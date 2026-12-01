@@ -5,6 +5,9 @@ on:
     branches: [ overdub-desktop ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -26,11 +29,22 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item "build/OverdubDesktop_artefacts/Release/Overdub Desktop.exe" "out/Overdub Desktop.exe"
-          Get-Item "out/Overdub Desktop.exe" | Format-List Name, Length
+          Copy-Item "build/OverdubDesktop_artefacts/Release/Overdub Desktop.exe" "out/Overdub-Desktop.exe"
+          Get-Item "out/Overdub-Desktop.exe" | Format-List Name, Length
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: Overdub-Desktop-Windows
-          path: out/Overdub Desktop.exe
+          path: out/Overdub-Desktop.exe
+
+      - name: Publish as a download (GitHub Release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: overdub-desktop-v0.1.${{ github.run_number }}
+          name: Overdub Desktop 0.1.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Windows 11 recording app with VST3 plugin support.
+            Download **Overdub-Desktop.exe** below and double-click it. No installer needed.
+          files: out/Overdub-Desktop.exe
