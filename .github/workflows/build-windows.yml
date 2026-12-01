@@ -1,0 +1,36 @@
+name: Build Overdub Desktop (Windows)
+
+on:
+  push:
+    branches: [ overdub-desktop ]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up the Microsoft C++ compiler
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Collect the app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item "build/OverdubDesktop_artefacts/Release/Overdub Desktop.exe" "out/Overdub Desktop.exe"
+          Get-Item "out/Overdub Desktop.exe" | Format-List Name, Length
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Overdub-Desktop-Windows
+          path: out/Overdub Desktop.exe
