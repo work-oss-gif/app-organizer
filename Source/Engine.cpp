@@ -77,6 +77,12 @@ void Engine::play()
 
 void Engine::stop()
 {
+    if (counting)
+    {
+        counting = false;
+        recBuffer.reset();
+        return;
+    }
     if (recording)
     {
         recording = false;
@@ -101,14 +107,13 @@ void Engine::setPosition (int64 samples)
 
 bool Engine::startRecording (String& error)
 {
-    if (recording) return false;
-    recTracks.clear();
+    if (recording || counting) return false;
+    bool anyArmed = false;
     {
         const ScopedLock sl (lock);
-        for (int i = 0; i < (int) tracks.size(); ++i)
-            if (tracks[(size_t) i]->armed) recTracks.push_back (i);
+        for (auto& t : tracks) anyArmed = anyArmed || t->armed.load();
     }
-    if (recTracks.empty()) { error = "Arm a track first (click its R button)."; return false; }
+    if (! anyArmed) { error = "Arm a track first (select it, or click its R button)."; return false; }
 
     auto* dev = deviceManager.getCurrentAudioDevice();
     if (dev == nullptr || dev->getActiveInputChannels().countNumberOfSetBits() == 0)
@@ -121,10 +126,33 @@ bool Engine::startRecording (String& error)
     recBuffer = std::make_unique<AudioBuffer<float>> (1, (int) (getSampleRate() * 600.0));
     recBuffer->clear();
     recWritePos = 0;
+    playing = false;
     recStart = position.load();
-    recording = true;
-    playing = true;
+    {
+        const ScopedLock sl (lock);
+        recLog.clear();
+        for (auto& t : tracks)
+            if (t->armed) recLog[t.get()].push_back ({ recStart, -1 });
+    }
+    if (countoff) { countPos = 0; counting = true; }   // 4 clicks first, then recording starts
+    else { recording = true; playing = true; }
     return true;
+}
+
+void Engine::setArmed (int trackIndex, bool on)
+{
+    const ScopedLock sl (lock);
+    if (trackIndex < 0 || trackIndex >= (int) tracks.size()) return;
+    auto* t = tracks[(size_t) trackIndex].get();
+    if (t->armed.load() == on) return;
+    t->armed = on;
+    if (recording || counting)
+    {
+        const auto p = counting ? recStart : position.load();
+        auto& segs = recLog[t];
+        if (on) segs.push_back ({ p, -1 });
+        else if (! segs.empty() && segs.back().b < 0) segs.back().b = p;
+    }
 }
 
 void Engine::finishRecording()
@@ -155,16 +183,24 @@ void Engine::finishRecording()
     auto peaks = makePeaks (*take, 0, len);
     {
         const ScopedLock sl (lock);
-        for (auto idx : recTracks)
+        const auto end = recStart + len;
+        for (auto& tp : tracks)
         {
-            if (idx >= (int) tracks.size()) continue;
-            auto& t = *tracks[(size_t) idx];
-            Clip c;
-            c.audio = take; c.start = recStart; c.offset = 0; c.length = len;
-            c.name = t.name + " Take " + String ((int) t.clips.size() + 1);
-            c.peaks = peaks; c.file = file;
-            t.clips.push_back (std::move (c));
+            auto it = recLog.find (tp.get());
+            if (it == recLog.end()) continue;
+            for (auto seg : it->second)
+            {
+                // one clip for every stretch this track was armed (punch in / out)
+                const auto a = jmax (seg.a, recStart), b = jmin (seg.b < 0 ? end : seg.b, end);
+                if (b - a < (int64) (sr * 0.05)) continue;
+                Clip c;
+                c.audio = take; c.start = a; c.offset = a - recStart; c.length = b - a;
+                c.name = tp->name + " Take " + String ((int) tp->clips.size() + 1);
+                c.peaks = peaks; c.file = file;
+                tp->clips.push_back (std::move (c));
+            }
         }
+        recLog.clear();
     }
     if (onTakeFinished) onTakeFinished();
 }
@@ -195,6 +231,68 @@ void Engine::deleteClip (int trackIndex, int clipIndex)
     auto& clips = tracks[(size_t) trackIndex]->clips;
     if (clipIndex >= 0 && clipIndex < (int) clips.size())
         clips.erase (clips.begin() + clipIndex);
+}
+
+bool Engine::splitClip (int ti, int ci, int64 at)
+{
+    const ScopedLock sl (lock);
+    if (ti < 0 || ti >= (int) tracks.size()) return false;
+    auto& clips = tracks[(size_t) ti]->clips;
+    if (ci < 0 || ci >= (int) clips.size()) return false;
+    auto c = clips[(size_t) ci];
+    const auto minLen = (int64) (getSampleRate() * 0.01);
+    if (at <= c.start + minLen || at >= c.start + c.length - minLen) return false;
+    Clip right = c;
+    right.start = at; right.offset = c.offset + (at - c.start); right.length = c.start + c.length - at;
+    clips[(size_t) ci].length = at - c.start;
+    clips.insert (clips.begin() + ci + 1, right);
+    return true;
+}
+
+void Engine::cutRange (const std::set<int>& trackIndexes, int64 a, int64 b, bool keepMiddle)
+{
+    const ScopedLock sl (lock);
+    const auto minLen = (int64) (getSampleRate() * 0.01);
+    for (auto ti : trackIndexes)
+    {
+        if (ti < 0 || ti >= (int) tracks.size()) continue;
+        std::vector<Clip> out;
+        for (auto& c : tracks[(size_t) ti]->clips)
+        {
+            const auto end = c.start + c.length;
+            if (end <= a || c.start >= b) { out.push_back (c); continue; }
+            auto piece = [&c] (int64 s0, int64 e0) { Clip p = c; p.start = s0; p.offset = c.offset + (s0 - c.start); p.length = e0 - s0; return p; };
+            if (c.start < a && a - c.start > minLen) out.push_back (piece (c.start, a));
+            const auto ms = jmax (a, c.start), me = jmin (b, end);
+            if (keepMiddle && me - ms > minLen) out.push_back (piece (ms, me));
+            if (end > b && end - b > minLen) out.push_back (piece (b, end));
+        }
+        tracks[(size_t) ti]->clips = std::move (out);
+    }
+}
+
+void Engine::duplicateClip (int ti, int ci)
+{
+    const ScopedLock sl (lock);
+    if (ti < 0 || ti >= (int) tracks.size()) return;
+    auto& clips = tracks[(size_t) ti]->clips;
+    if (ci < 0 || ci >= (int) clips.size()) return;
+    Clip copy = clips[(size_t) ci];
+    copy.start += copy.length;
+    clips.push_back (copy);
+}
+
+void Engine::trimClip (int ti, int ci, int64 start, int64 offset, int64 length)
+{
+    const ScopedLock sl (lock);
+    if (ti < 0 || ti >= (int) tracks.size()) return;
+    auto& clips = tracks[(size_t) ti]->clips;
+    if (ci < 0 || ci >= (int) clips.size()) return;
+    auto& c = clips[(size_t) ci];
+    const auto full = (int64) c.audio->getNumSamples();
+    offset = jlimit ((int64) 0, full - 1, offset);
+    length = jlimit ((int64) 1, full - offset, length);
+    c.start = jmax ((int64) 0, start); c.offset = offset; c.length = length;
 }
 
 int64 Engine::songLength() const
@@ -305,27 +403,29 @@ void Engine::renderBlock (AudioBuffer<float>& out, int64 pos, int n, bool withCl
     masterMeter = jmax (out.getMagnitude (0, n), masterMeter.load() * 0.85f);
 
     // metronome click (not included in exports)
-    if (withClick && metronome)
+    if (withClick && metronome) addClicks (out, pos, n);
+}
+
+void Engine::addClicks (AudioBuffer<float>& out, int64 pos, int n)
+{
+    const double sr = getSampleRate(), beatLen = sr * 60.0 / jmax (20.0, tempo.load());
+    auto beat = (int64) std::ceil ((double) pos / beatLen);
+    for (int i = 0; i < n; ++i)
     {
-        const double sr = getSampleRate(), beatLen = sr * 60.0 / jmax (20.0, tempo.load());
-        auto beat = (int64) std::ceil ((double) pos / beatLen);
-        for (int i = 0; i < n; ++i)
+        if ((double) (pos + i) >= (double) beat * beatLen)
         {
-            if ((double) (pos + i) >= (double) beat * beatLen)
-            {
-                clickRemaining = (int) (sr * 0.03);
-                clickFreq = (beat % 4 == 0) ? 1600.0f : 1000.0f;
-                clickPhase = 0;
-                ++beat;
-            }
-            if (clickRemaining > 0)
-            {
-                const float env = (float) clickRemaining / (float) (sr * 0.03);
-                const float v = 0.25f * env * (float) std::sin (clickPhase);
-                clickPhase += MathConstants<double>::twoPi * clickFreq / sr;
-                out.addSample (0, i, v); out.addSample (1, i, v);
-                --clickRemaining;
-            }
+            clickRemaining = (int) (sr * 0.03);
+            clickFreq = (beat % 4 == 0) ? 1600.0f : 1000.0f;
+            clickPhase = 0;
+            ++beat;
+        }
+        if (clickRemaining > 0)
+        {
+            const float env = (float) clickRemaining / (float) (sr * 0.03);
+            const float v = 0.25f * env * (float) std::sin (clickPhase);
+            clickPhase += MathConstants<double>::twoPi * clickFreq / sr;
+            out.addSample (0, i, v); out.addSample (1, i, v);
+            --clickRemaining;
         }
     }
 }
@@ -357,13 +457,24 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
         }
     }
 
-    if (playing)
+    if (counting)
+    {
+        // count-off: 4 clicks, then recording starts at the same spot
+        mixBuf.clear (0, n);
+        addClicks (mixBuf, countPos, n);
+        countPos += n;
+        const double beatLen = getSampleRate() * 60.0 / jmax (20.0, tempo.load());
+        if ((double) countPos >= 4.0 * beatLen) { counting = false; recording = true; playing = true; }
+    }
+    else if (playing)
     {
         const ScopedTryLock sl (lock);
         if (sl.isLocked())
         {
             renderBlock (mixBuf, position.load(), n, true);
             position += n;
+            const auto ls = loopStart.load(), le = loopEnd.load();
+            if (loop && ! recording && le > ls && position.load() >= le) position = ls;
         }
         else mixBuf.clear (0, n);
     }

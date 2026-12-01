@@ -4,6 +4,8 @@
 #include <atomic>
 #include <memory>
 #include <vector>
+#include <map>
+#include <set>
 
 // One recorded piece of audio placed on a track.
 struct Clip
@@ -33,6 +35,7 @@ struct Track
     std::atomic<float> pan { 0.0f };     // -1 .. +1
     std::atomic<bool> mute { false }, solo { false }, armed { false };
     std::atomic<float> meter { 0.0f };   // peak level for the UI
+    int height = 72;                     // track height in the timeline (pixels)
 };
 
 class Engine : public juce::AudioIODeviceCallback
@@ -62,7 +65,12 @@ public:
     juce::int64 getPosition() const { return position.load(); }
     bool isPlaying() const { return playing.load(); }
     bool isRecording() const { return recording.load(); }
-    bool startRecording (juce::String& error);   // records input 1 onto every armed track
+    bool isCounting() const { return counting.load(); }
+    bool startRecording (juce::String& error);   // records input 1 onto every armed track (after the count-off)
+    void setArmed (int trackIndex, bool on);      // while recording this punches the track in / out
+    std::atomic<bool> countoff { true };
+    std::atomic<bool> loop { false };
+    std::atomic<juce::int64> loopStart { 0 }, loopEnd { 0 };
     double getSampleRate() const { return sampleRate.load(); }
     std::atomic<double> tempo { 120.0 };
     std::atomic<bool> metronome { true };
@@ -77,6 +85,10 @@ public:
 
     // --- editing ---
     void deleteClip (int trackIndex, int clipIndex);
+    bool splitClip (int trackIndex, int clipIndex, juce::int64 at);
+    void cutRange (const std::set<int>& trackIndexes, juce::int64 a, juce::int64 b, bool keepMiddleAsClip);
+    void duplicateClip (int trackIndex, int clipIndex);
+    void trimClip (int trackIndex, int clipIndex, juce::int64 start, juce::int64 offset, juce::int64 length);
 
     // --- export: renders the whole song through all plugins to a WAV file ---
     bool exportMix (const juce::File& file, juce::String& error, std::function<void (double)> progress);
@@ -92,6 +104,7 @@ public:
 
 private:
     void renderBlock (juce::AudioBuffer<float>& out, juce::int64 pos, int numSamples, bool withClick);
+    void addClicks (juce::AudioBuffer<float>& out, juce::int64 pos, int numSamples);
     void finishRecording();
     void prepareAllPlugins();
     static std::vector<float> makePeaks (const juce::AudioBuffer<float>&, juce::int64 offset, juce::int64 length);
@@ -107,7 +120,10 @@ private:
     std::unique_ptr<juce::AudioBuffer<float>> recBuffer;
     std::atomic<juce::int64> recWritePos { 0 };
     juce::int64 recStart = 0;
-    std::vector<int> recTracks;
+    struct Seg { juce::int64 a, b; };
+    std::map<Track*, std::vector<Seg>> recLog;   // when each track was armed during the take
+    std::atomic<bool> counting { false };
+    juce::int64 countPos = 0;
     int takeCounter = 0;
 
     double clickPhase = 0.0; int clickRemaining = 0; float clickFreq = 1000.0f;
